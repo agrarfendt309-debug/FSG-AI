@@ -1,3 +1,63 @@
+const PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status) {
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+function isRetryableMessage(msg) {
+  const lower = String(msg || '').toLowerCase();
+  return (
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('rate limit') ||
+    lower.includes('try again')
+  );
+}
+
+async function callGeminiWithRetry({ apiKey, model, payload, maxRetries = 2, baseDelayMs = 700 }) {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  let lastStatus = 500;
+  let lastErrorMessage = 'Fehler bei der Gemini API.';
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const geminiRes = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+
+    const raw = await geminiRes.json().catch(() => ({}));
+
+    if (geminiRes.ok) {
+      return { ok: true, raw };
+    }
+
+    lastStatus = geminiRes.status;
+    lastErrorMessage = raw?.error?.message || `Gemini API Fehler (${geminiRes.status}).`;
+
+    const shouldRetry =
+      attempt < maxRetries &&
+      (isRetryableStatus(geminiRes.status) || isRetryableMessage(lastErrorMessage));
+
+    if (!shouldRetry) {
+      return { ok: false, status: lastStatus, errorMessage: lastErrorMessage };
+    }
+
+    const jitter = Math.floor(Math.random() * 200);
+    const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
+    await sleep(delay);
+  }
+
+  return { ok: false, status: lastStatus, errorMessage: lastErrorMessage };
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Methode nicht erlaubt.' });
@@ -83,28 +143,47 @@ Antworte ausschließlich als valides JSON ohne Markdown-Codeblöcke mit diesem S
       { role: 'user', parts }
     ];
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const geminiRes = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents,
-        generationConfig: {
-          temperature: 0.4,
-          responseMimeType: 'application/json'
-        }
-      })
+    const payload = {
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents,
+      generationConfig: {
+        temperature: 0.4,
+        responseMimeType: 'application/json'
+      }
+    };
+
+    // 1. Hauptmodell mit Retry versuchen
+    let result = await callGeminiWithRetry({
+      apiKey,
+      model: PRIMARY_MODEL,
+      payload,
+      maxRetries: 2,
+      baseDelayMs: 700
     });
 
-    const raw = await geminiRes.json();
-    if (!geminiRes.ok) {
-      return res.status(geminiRes.status).json({
-        error: raw?.error?.message || 'Fehler bei der Gemini API.'
+    // 2. Bei Überlastung/Rate-Limit kurz auf Fallback-Modell ausweichen
+    if (!result.ok && (isRetryableStatus(result.status) || isRetryableMessage(result.errorMessage))) {
+      result = await callGeminiWithRetry({
+        apiKey,
+        model: FALLBACK_MODEL,
+        payload,
+        maxRetries: 1,
+        baseDelayMs: 600
       });
     }
 
-    const textOut = raw?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+    if (!result.ok) {
+      const isDemandError =
+        isRetryableStatus(result.status) || isRetryableMessage(result.errorMessage);
+
+      return res.status(isDemandError ? 503 : result.status).json({
+        error: isDemandError
+          ? 'Der KI-Dienst hat gerade eine hohe Auslastung. Bitte sende deine Nachricht in ein paar Sekunden noch einmal.'
+          : result.errorMessage
+      });
+    }
+
+    const textOut = result.raw?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     let parsed = {};
     try {
       parsed = JSON.parse(textOut);
